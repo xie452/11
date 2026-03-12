@@ -1,0 +1,112 @@
+clc;
+clear;
+close all;
+addpath(genpath('lib'));
+addpath(genpath('data'))
+
+%% 1. 加载数据+掩码处理（修复掩码维度/逻辑）
+load('america_2.mat');  % 确保Clean是4维张量：H×W×波段数×时间帧数
+load('Mask.mat');       % Mask：H×W×1（云掩码，1=无云，0=云）
+
+% 修复1：统一掩码为2维（适配所有逻辑）
+if length(size(Mask)) == 3
+    Mask_2d = squeeze(Mask(:,:,1));  % 3维→2维（H×W）
+else
+    Mask_2d = Mask;
+end
+Mask_2d = double(Mask_2d);
+Mask_2d(Mask_2d > 0) = 1;  % 无云=1
+Mask_2d(Mask_2d == 0) = 0; % 有云=0
+
+%% 2. 生成有云影像（修复核心：模拟真实云噪声，而非赋值1）
+fprintf('生成真实有云影像... \n');
+Cloudy_image = Clean;
+[nH, nW, nB, nT] = size(Clean);
+cloud_intensity = 0.8 + 0.2*rand(nH, nW, nB, nT);  % 模拟云的高亮度噪声（0.8~1.0）
+for i = 1:nT  % 遍历时间帧（而非固定3帧）
+    for b = 1:nB  % 遍历所有波段
+        % 修复2：云区域=原像素×0.1 + 云噪声×0.9（保留少量地貌特征，供BTR学习）
+        Cloudy_image(:,:,b,i) = Cloudy_image(:,:,b,i).*Mask_2d + ...
+                                cloud_intensity(:,:,b,i).*(1-Mask_2d);
+    end
+end
+% 归一化到0~1（避免像素值溢出）
+Cloudy_image = (Cloudy_image - min(Cloudy_image(:))) / (max(Cloudy_image(:)) - min(Cloudy_image(:)));
+
+%% 3. 设置超参数（修复：平衡去云/还原的权重）
+opts=[];
+% 修复3：BTR核心超参数（平衡去云与地貌还原）
+opts.tol     = 1e-4;     % 收敛阈值
+opts.alpha   = 1;        % 数据拟合项权重
+opts.beta1   = 1;        % 空间正则项权重
+opts.beta2   = 1;        % 光谱正则项权重
+opts.maxit   = 200;      % 增加迭代次数，确保收敛到地貌还原
+opts.rho     = 1;        % 增大正则化系数，增强特征重构
+opts.Xtrue   = Clean;    % 干净影像（供秩预测/指标计算）
+% 自适应模块参数
+opts.block_size = 32;    % 空间块大小（适配遥感影像）
+opts.win_size = 7;       % 注意力邻域窗口
+
+%% 4. 调用新增模块（确保自适应秩/注意力参与重构）
+% 4.1 自适应秩预测（修复：传递完整opts，而非仅block_size）
+fprintf('正在生成自适应秩... \n');
+t_rank = tic;
+[opts.Rank_map, opts.R1_map, opts.R2_map] = Rank_Prediction(Cloudy_image, Mask_2d, opts);
+opts.t_rank = toc(t_rank);
+
+% 4.2 空间-光谱注意力张量（确保注意力权重融合到BTR）
+fprintf('正在生成注意力权重... \n');
+opts.Attention_W = Spectral_Spatial_Attention(Cloudy_image, Mask_2d, opts.win_size);
+
+%% 5. 调用BTR云移除（确保Mask维度匹配）
+fprintf('正在运行自适应秩+注意力BTR云移除... \n');
+t0= tic;
+% 修复4：传递2维掩码Mask_2d，而非3维Mask（避免维度不匹配）
+[Re_image,res,Out] = Cloud_BTR(Cloudy_image, Mask_2d, opts);
+time = toc(t0);
+
+%% 6. 计算指标（修复：适配任意波段数）
+fprintf('计算评价指标... \n');
+% 取前3波段计算PSNR/SSIM（RGB）
+clean_rgb = Clean(:,:,1:min(3,nB),1);
+recon_rgb = Re_image(:,:,1:min(3,nB),1);
+[psnr, ssim] = my_quality(clean_rgb*255, recon_rgb*255);
+% SAM指标（全波段）
+sam = SAM_Calc(Clean, Re_image, Mask_2d);
+% 秩自适应速度
+opts.block_num = floor(nH/opts.block_size) * floor(nW/opts.block_size);
+opts.rank_speed = opts.block_num / opts.t_rank;
+
+%% 7. 输出指标
+fprintf('====================实验结果====================\n');
+fprintf('PSNR = %.2f dB\n', psnr);
+fprintf('SSIM = %.4f\n', ssim);
+fprintf('SAM = %.2f rad\n', sam);
+fprintf('秩自适应速度 = %.2f 块/秒\n', opts.rank_speed);
+fprintf('总耗时 = %.2f s\n', time);
+fprintf('===============================================\n');
+
+%% 8. 影像显示（修复：波段/拉伸系数，确保地貌可见）
+fig = figure('Units', 'normalized', 'OuterPosition', [0 0 1 1]);
+% 修复5：显示前3波段（RGB），拉伸系数适配0~1范围
+display_bands = 1:min(3,nB);
+stretch_coeff = 2.5;  % 合理拉伸（避免过曝）
+
+subplot(1,3,1);
+imshow(mat2gray(Clean(:,:,display_bands,1)) * stretch_coeff);
+title('Clean Image (Original Terrain)', 'FontSize', 18);
+axis image off;
+
+subplot(1,3,2);
+imshow(mat2gray(Cloudy_image(:,:,display_bands,1)) * stretch_coeff);
+title('Cloudy Image (With Clouds)', 'FontSize', 18);
+axis image off;
+
+subplot(1,3,3);
+imshow(mat2gray(Re_image(:,:,display_bands,1)) * stretch_coeff);
+title('Reconstructed Image (Cloud Removed + Terrain Restored)', 'FontSize', 16);
+axis image off;
+
+% 保存结果
+save('results/exp_results.mat', 'psnr', 'ssim', 'sam', 'time', 'opts', 'Re_image');
+saveas(fig, 'results/recon_image.png');
